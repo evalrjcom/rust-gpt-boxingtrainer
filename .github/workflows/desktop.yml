@@ -1,0 +1,73 @@
+name: Desktop builds
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86-64
+            os: ubuntu-24.04
+            platform: linux
+          - name: Windows x64
+            os: windows-2025
+            platform: windows
+    runs-on: ${{ matrix.os }}
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake build-essential pkg-config xvfb xauth \
+            libx11-dev libxext-dev libxinerama-dev libxcursor-dev libxrender-dev \
+            libxfixes-dev libxft-dev libxrandr-dev libfontconfig-dev libcairo2-dev libpango1.0-dev
+
+      - name: Install Rust checks
+        run: rustup component add rustfmt clippy
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --no-default-features --all-targets -- -D warnings
+      - run: cargo test --locked --no-default-features
+      - run: cargo build --locked --no-default-features --release
+
+      - name: Smoke test Linux startup
+        if: runner.os == 'Linux'
+        run: |
+          status=0
+          xvfb-run -a timeout 5s ./target/release/boxingtrainer || status=$?
+          test "$status" -eq 124
+
+      - name: Smoke test Windows startup
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $app = Start-Process -FilePath target/release/boxingtrainer.exe -PassThru
+          try {
+            Start-Sleep -Seconds 5
+            if ($app.HasExited) {
+              throw "Corner Coach exited during startup with code $($app.ExitCode)"
+            }
+          } finally {
+            if (-not $app.HasExited) { Stop-Process -Id $app.Id }
+          }
+
+      - name: Package release
+        run: python tools/package.py --platform ${{ matrix.platform }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: corner-coach-${{ matrix.platform }}-x86_64
+          path: dist/
+          if-no-files-found: error
