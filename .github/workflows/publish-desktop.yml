@@ -63,6 +63,8 @@ jobs:
           windows="corner-coach-$RELEASE_VERSION-windows-x86_64.zip"
           for asset in "$linux" "$windows"; do
             read -r expected filename < "$asset.sha256"
+            # Accept checksum sidecars written by earlier Windows builds.
+            filename=${filename%$'\r'}
             [[ "$filename" == "$asset" ]]
             [[ "$expected" =~ ^[a-f0-9]{64}$ ]]
             printf '%s  %s\n' "$expected" "$asset" | sha256sum --check --strict

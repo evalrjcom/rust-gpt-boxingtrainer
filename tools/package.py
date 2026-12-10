@@ -82,7 +82,7 @@ def package(platform, binary, output):
 
     checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
     archive.with_suffix(archive.suffix + ".sha256").write_text(
-        f"{checksum}  {archive.name}\n", encoding="ascii")
+        f"{checksum}  {archive.name}\n", encoding="ascii", newline="\n")
     print(archive)
 
 
