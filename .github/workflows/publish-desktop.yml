@@ -1,0 +1,82 @@
+name: Publish desktop release
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_run_id:
+        description: Successful Desktop builds run ID from a push to main
+        required: true
+        type: string
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: desktop-release
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BUILD_RUN_ID: ${{ inputs.build_run_id }}
+    steps:
+      - name: Verify build run and release version
+        id: build
+        shell: bash
+        run: |
+          [[ "$BUILD_RUN_ID" =~ ^[0-9]+$ ]]
+          sha=$(gh api "repos/$GH_REPO/actions/runs/$BUILD_RUN_ID" | jq -er '
+            select(.path == ".github/workflows/desktop.yml"
+              and .event == "push"
+              and .head_branch == "main"
+              and .head_repository.full_name == .repository.full_name
+              and .status == "completed"
+              and .conclusion == "success")
+            | .head_sha')
+          [[ "$sha" =~ ^[a-f0-9]{40}$ ]]
+          version=$(gh api "repos/$GH_REPO/contents/Cargo.toml?ref=$sha" --jq .content |
+            base64 -d | python -c 'import sys,tomllib; print(tomllib.load(sys.stdin.buffer)["package"]["version"])')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          printf 'sha=%s\nversion=%s\n' "$sha" "$version" >> "$GITHUB_OUTPUT"
+
+      - name: Download packages from the verified run
+        uses: actions/download-artifact@v6
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.build_run_id }}
+          pattern: corner-coach-*-x86_64
+          path: packages
+          merge-multiple: true
+
+      - name: Verify checksums and publish
+        env:
+          RELEASE_VERSION: ${{ steps.build.outputs.version }}
+          TARGET_SHA: ${{ steps.build.outputs.sha }}
+        shell: bash
+        working-directory: packages
+        run: |
+          linux="corner-coach-$RELEASE_VERSION-linux-x86_64.tar.gz"
+          windows="corner-coach-$RELEASE_VERSION-windows-x86_64.zip"
+          for asset in "$linux" "$windows"; do
+            read -r expected filename < "$asset.sha256"
+            [[ "$filename" == "$asset" ]]
+            [[ "$expected" =~ ^[a-f0-9]{64}$ ]]
+            printf '%s  %s\n' "$expected" "$asset" | sha256sum --check --strict
+          done
+
+          cat > "$RUNNER_TEMP/release-notes.md" <<'NOTES'
+          Corner Coach is a desktop boxing simulator with interactive lessons, adaptive drills, ghost replay, and scored challenges.
+
+          - **Windows x64** — Extract the ZIP and open `boxingtrainer.exe`.
+          - **Linux x86-64** — Extract the tarball and run `./boxingtrainer`. This package was built on Ubuntu 24.04 and uses X11, Cairo, and Pango.
+
+          Each archive has a matching SHA-256 checksum.
+          NOTES
+
+          gh release create "v$RELEASE_VERSION" --target "$TARGET_SHA" \
+            --title "Corner Coach $RELEASE_VERSION" --notes-file "$RUNNER_TEMP/release-notes.md" \
+            "$linux" "$linux.sha256" "$windows" "$windows.sha256"
