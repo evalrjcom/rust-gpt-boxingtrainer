@@ -19,13 +19,23 @@ jobs:
             os: ubuntu-24.04
             platform: linux
             cargo_flags: --no-default-features
+            toolchain: stable
+            package: true
+          - name: Linux minimum Rust 1.88
+            os: ubuntu-24.04
+            platform: linux
+            cargo_flags: --no-default-features
+            toolchain: 1.88.0
+            package: false
           - name: Windows x64
             os: windows-2025
             platform: windows
             cargo_flags: --features bundled-fltk
+            toolchain: stable
+            package: true
     runs-on: ${{ matrix.os }}
     env:
-      RUSTUP_TOOLCHAIN: stable
+      RUSTUP_TOOLCHAIN: ${{ matrix.toolchain }}
       CARGO_TERM_COLOR: always
       # Match Cargo.toml. The Windows bundle avoids compiling FLTK's
       # copysign fallback with the runner's newer MSVC toolset.
@@ -41,19 +51,35 @@ jobs:
             libx11-dev libxext-dev libxinerama-dev libxcursor-dev libxrender-dev \
             libxfixes-dev libxft-dev libxrandr-dev libfontconfig-dev libcairo2-dev libpango1.0-dev
 
+      - name: Install minimum Rust toolchain
+        if: matrix.toolchain != 'stable'
+        run: rustup toolchain install ${{ matrix.toolchain }} --profile minimal
       - name: Install Rust checks
+        if: matrix.package
         run: rustup component add rustfmt clippy
+      - name: Test release packaging
+        if: matrix.package
+        run: python -B -m unittest discover -s tools
       - run: cargo fmt --all --check
+        if: matrix.package
       - run: cargo clippy --locked ${{ matrix.cargo_flags }} --all-targets -- -D warnings
+        if: matrix.package
       - run: cargo test --locked ${{ matrix.cargo_flags }}
       - run: cargo build --locked ${{ matrix.cargo_flags }} --release
+        if: matrix.package
 
       - name: Smoke test Linux startup
-        if: runner.os == 'Linux'
+        if: matrix.package && runner.os == 'Linux'
         run: |
           status=0
           xvfb-run -a timeout 5s ./target/release/boxingtrainer || status=$?
           test "$status" -eq 124
+
+      - name: Smoke test Linux high-DPI rendering
+        if: matrix.package && runner.os == 'Linux'
+        run: |
+          xvfb-run -a -s "-screen 0 3200x2000x24" timeout 15s env FLTK_SCALING_FACTOR=1.5 \
+            ./target/release/boxingtrainer --check-startup-scale 1.5
 
       - name: Smoke test Windows startup
         if: runner.os == 'Windows'
@@ -69,9 +95,26 @@ jobs:
             if (-not $app.HasExited) { Stop-Process -Id $app.Id }
           }
 
+      - name: Smoke test Windows high-DPI rendering
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          FLTK_SCALING_FACTOR: '1.5'
+        run: |
+          $app = Start-Process -FilePath target/release/boxingtrainer.exe -PassThru -ArgumentList '--check-startup-scale', '1.5'
+          try {
+            if (-not $app.WaitForExit(15000)) { throw 'High-DPI startup timed out' }
+            $app.Refresh()
+            if ($app.ExitCode -ne 0) { throw "High-DPI startup failed with exit code $($app.ExitCode)" }
+          } finally {
+            if (-not $app.HasExited) { Stop-Process -Id $app.Id }
+          }
+
       - name: Package release
+        if: matrix.package
         run: python tools/package.py --platform ${{ matrix.platform }}
       - uses: actions/upload-artifact@v4
+        if: matrix.package
         with:
           name: corner-coach-${{ matrix.platform }}-x86_64
           path: dist/

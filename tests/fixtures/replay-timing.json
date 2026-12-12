@@ -1,0 +1,57 @@
+[
+  {
+    "name": "defense one tick early and next attempt too late",
+    "difficulty": "Rookie",
+    "pattern": "Jab",
+    "stance": "Orthodox",
+    "inputs": [
+      {"tick": 113, "action": "RearSlip", "accepted": true},
+      {"tick": 114, "action": "Cross", "accepted": false},
+      {"tick": 143, "action": "RearSlip", "accepted": true}
+    ],
+    "marks": [142, null, null, null],
+    "score": 0,
+    "errors": [1, 1, 0]
+  },
+  {
+    "name": "first valid defense, final counter and guard ticks",
+    "difficulty": "Rookie",
+    "pattern": "Jab",
+    "stance": "Southpaw",
+    "inputs": [
+      {"tick": 114, "action": "RearSlip", "accepted": true},
+      {"tick": 222, "action": "Cross", "accepted": true},
+      {"tick": 264, "action": "Guard", "accepted": true}
+    ],
+    "marks": [142, 142, 234, 276],
+    "score": 275,
+    "errors": [0, 0, 0]
+  },
+  {
+    "name": "final defense tick and counter one tick too late",
+    "difficulty": "Rookie",
+    "pattern": "Jab",
+    "stance": "Orthodox",
+    "inputs": [
+      {"tick": 139, "action": "RearSlip", "accepted": true},
+      {"tick": 223, "action": "Cross", "accepted": true}
+    ],
+    "marks": [142, 151, null, null],
+    "score": 100,
+    "errors": [0, 1, 0]
+  },
+  {
+    "name": "no defense score outside the attack's reach",
+    "difficulty": "Rookie",
+    "pattern": "Jab",
+    "stance": "Orthodox",
+    "inputs": [
+      {"tick": 0, "action": "Back", "accepted": true},
+      {"tick": 32, "action": "RearStep", "accepted": true},
+      {"tick": 126, "action": "RearSlip", "accepted": true}
+    ],
+    "marks": [142, null, null, null],
+    "score": 0,
+    "errors": [0, 0, 1]
+  }
+]

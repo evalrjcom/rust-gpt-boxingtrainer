@@ -98,7 +98,8 @@ impl View {
                 (-x * zoom + offset, (1.11 - y) * zoom - z * 0.048, zoom)
             }
         };
-        let unit = self.height;
+        // A tall, narrow window must also fit the boxers horizontally.
+        let unit = self.height.min(self.width * 0.65);
         (
             (
                 self.x as f32 + self.width / 2.0 + u * unit,
@@ -892,5 +893,21 @@ mod tests {
         view.distance -= 0.27;
         view.shift.0 = 0.0;
         assert!(stance == RingKey::new(&view, 1.0));
+    }
+    #[test]
+    fn tall_ring_keeps_staggered_stance_in_the_viewport() {
+        let view = View {
+            camera: Camera::Stance,
+            width: 588.0,
+            height: 1400.0,
+            x: 20,
+            y: 126,
+            distance: 1.49,
+            shift: (0.0, 0.0),
+        };
+        for point in [(1.10, 1.40, 0.31), (-0.35, 1.40, 1.60)] {
+            let ((x, _), _) = view.project(point);
+            assert!((20.0..608.0).contains(&x));
+        }
     }
 }

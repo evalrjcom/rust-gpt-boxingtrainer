@@ -79,6 +79,28 @@ jobs:
           Each archive has a matching SHA-256 checksum.
           NOTES
 
-          gh release create "v$RELEASE_VERSION" --target "$TARGET_SHA" \
+          tag="v$RELEASE_VERSION"
+          tag_ref="$RUNNER_TEMP/release-tag.json"
+          if ! gh api "repos/$GH_REPO/git/ref/tags/$tag" > "$tag_ref"; then
+            jq -e '.status == "404"' "$tag_ref" > /dev/null
+            gh api --method POST "repos/$GH_REPO/git/refs" \
+              -f ref="refs/tags/$tag" -f sha="$TARGET_SHA" > "$tag_ref"
+          fi
+
+          # --target is ignored for an existing tag. Resolve lightweight and
+          # annotated tags first so the release always matches the built commit.
+          tag_type=$(jq -er '.object.type' "$tag_ref")
+          tag_sha=$(jq -er '.object.sha' "$tag_ref")
+          while [[ "$tag_type" == tag ]]; do
+            gh api "repos/$GH_REPO/git/tags/$tag_sha" > "$tag_ref"
+            tag_type=$(jq -er '.object.type' "$tag_ref")
+            tag_sha=$(jq -er '.object.sha' "$tag_ref")
+          done
+          if [[ "$tag_type" != commit || "$tag_sha" != "$TARGET_SHA" ]]; then
+            echo "Release tag $tag does not point to the verified build commit." >&2
+            exit 1
+          fi
+
+          gh release create "$tag" --verify-tag \
             --title "Corner Coach $RELEASE_VERSION" --notes-file "$RUNNER_TEMP/release-notes.md" \
             "$linux" "$linux.sha256" "$windows" "$windows.sha256"

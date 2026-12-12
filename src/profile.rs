@@ -34,7 +34,7 @@ impl Default for Guides {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profile {
     pub stance: Stance,
@@ -46,6 +46,7 @@ pub struct Profile {
     pub looping: bool,
     pub adaptive: bool,
     pub ghost: bool,
+    pub spoken_coach: bool,
     pub best: [u32; Stage::ALL.len()],
     pub medals: [u8; Stage::ALL.len()],
 }
@@ -62,6 +63,7 @@ impl Default for Profile {
             looping: true,
             adaptive: false,
             ghost: true,
+            spoken_coach: false,
             best: [0; Stage::ALL.len()],
             medals: [0; Stage::ALL.len()],
         }
@@ -70,17 +72,15 @@ impl Default for Profile {
 
 impl Profile {
     pub fn location() -> PathBuf {
-        let state = std::env::var_os("XDG_STATE_HOME")
-            .filter(|value| !value.is_empty())
-            .or_else(|| std::env::var_os("APPDATA").filter(|value| !value.is_empty()))
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .filter(|home| home.is_absolute())
-                    .map(|home| home.join(".local/state"))
-            })
+        let absolute = |name| {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+        };
+        // A relative override should not hide a valid platform profile directory.
+        let state = absolute("XDG_STATE_HOME")
+            .or_else(|| absolute("APPDATA"))
+            .or_else(|| absolute("HOME").map(|home| home.join(".local/state")))
             .unwrap_or_else(std::env::temp_dir);
         state.join("boxingtrainer").join("profile.json")
     }
@@ -106,6 +106,14 @@ impl Profile {
     }
 
     pub fn save(&mut self, path: &Path) -> io::Result<()> {
+        self.persist(path, None)
+    }
+
+    pub fn save_changes(&mut self, path: &Path, baseline: &Self) -> io::Result<()> {
+        self.persist(path, Some(baseline))
+    }
+
+    fn persist(&mut self, path: &Path, baseline: Option<&Self>) -> io::Result<()> {
         if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
             fs::create_dir_all(dir)?;
         }
@@ -117,31 +125,105 @@ impl Profile {
             .truncate(false)
             .open(path.with_extension("lock"))?;
         FileExt::lock_exclusive(&lock)?;
-        let current = Self::load(path)?;
-        for stage in Stage::ALL {
-            self.update_record(
-                stage,
-                current.best[stage as usize],
-                current.medals[stage as usize],
-            );
-        }
-        let data = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
-        let temporary = path.with_extension(format!(
-            "{}.{}.tmp",
-            std::process::id(),
-            SAVE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
+        let mut current = match fs::metadata(path) {
+            Ok(_) => {
+                let mut current = Self::load(path)?;
+                if let Some(baseline) = baseline {
+                    self.merge_changes(baseline, &mut current);
+                    current
+                } else {
+                    let mut replacement = self.clone();
+                    replacement.merge_records(&current);
+                    replacement
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => self.clone(),
+            Err(error) => return Err(error),
+        };
+        current
+            .medals
+            .iter_mut()
+            .for_each(|medal| *medal = (*medal).min(3));
+        let data = serde_json::to_vec_pretty(&current).map_err(io::Error::other)?;
+        // A crashed process can leave a temporary file behind. A reused PID can
+        // skip that name and still save without touching the stale file.
+        let (temporary, mut file) = loop {
+            let name = path.with_extension(format!(
+                "{}.{}.tmp",
+                std::process::id(),
+                SAVE_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+            ));
+            match OpenOptions::new().write(true).create_new(true).open(&name) {
+                Ok(file) => break (name, file),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        };
         let written = file.write_all(&data).and_then(|()| file.sync_all());
         drop(file); // Close the file before renaming it on Windows.
         let result = written.and_then(|()| fs::rename(&temporary, path));
         if result.is_err() {
             let _ = fs::remove_file(&temporary);
+        } else {
+            self.best = current.best;
+            self.medals = current.medals;
         }
         result
+    }
+
+    fn merge_changes(&self, baseline: &Self, current: &mut Self) {
+        // Only write preferences this window actually changed. Treat the entire
+        // binding table as one preference so key swaps keep their uniqueness.
+        if self.stance != baseline.stance {
+            current.stance = self.stance;
+        }
+        if self.reduced_motion != baseline.reduced_motion {
+            current.reduced_motion = self.reduced_motion;
+        }
+        if self.keys != baseline.keys {
+            current.keys = self.keys;
+        }
+        if self.guides.feet != baseline.guides.feet {
+            current.guides.feet = self.guides.feet;
+        }
+        if self.guides.head != baseline.guides.head {
+            current.guides.head = self.guides.head;
+        }
+        if self.guides.punch != baseline.guides.punch {
+            current.guides.punch = self.guides.punch;
+        }
+        if self.guides.guard != baseline.guides.guard {
+            current.guides.guard = self.guides.guard;
+        }
+        if self.speed != baseline.speed {
+            current.speed = self.speed;
+        }
+        if self.difficulty != baseline.difficulty {
+            current.difficulty = self.difficulty;
+        }
+        if self.looping != baseline.looping {
+            current.looping = self.looping;
+        }
+        if self.adaptive != baseline.adaptive {
+            current.adaptive = self.adaptive;
+        }
+        if self.ghost != baseline.ghost {
+            current.ghost = self.ghost;
+        }
+        if self.spoken_coach != baseline.spoken_coach {
+            current.spoken_coach = self.spoken_coach;
+        }
+        current.merge_records(self);
+    }
+
+    fn merge_records(&mut self, source: &Self) {
+        for stage in Stage::ALL {
+            self.update_record(
+                stage,
+                source.best[stage as usize],
+                source.medals[stage as usize],
+            );
+        }
     }
 
     pub fn update_record(&mut self, stage: Stage, score: u32, medal: u8) {
@@ -187,6 +269,7 @@ mod tests {
         profile.looping = false;
         profile.adaptive = true;
         profile.ghost = false;
+        profile.spoken_coach = true;
         profile.update_record(Stage::Counters, 170, 2);
         profile.update_record(Stage::Counters, 100, 1);
         profile.save(&path).unwrap();
@@ -203,9 +286,9 @@ mod tests {
         let mut first = Profile::default();
         let mut second = Profile::default();
         first.update_record(Stage::Footwork, 600, 2);
-        first.save(&path).unwrap();
+        first.save_changes(&path, &Profile::default()).unwrap();
         second.update_record(Stage::Counters, 500, 1);
-        second.save(&path).unwrap();
+        second.save_changes(&path, &Profile::default()).unwrap();
 
         let stored = Profile::load(&path).unwrap();
         assert_eq!(stored.best, [600, 0, 500, 0]);
@@ -219,10 +302,42 @@ mod tests {
         let path = std::env::temp_dir().join(format!("boxing-corrupt-{}.json", std::process::id()));
         fs::write(&path, b"incomplete JSON").unwrap();
         assert_eq!(
-            Profile::default().save(&path).unwrap_err().kind(),
+            Profile::default()
+                .save_changes(&path, &Profile::default())
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::InvalidData
         );
         assert_eq!(fs::read(&path).unwrap(), b"incomplete JSON");
+        fs::remove_file(path.with_extension("lock")).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn an_unrelated_save_keeps_another_windows_preference_changes() {
+        let path =
+            std::env::temp_dir().join(format!("boxing-merge-prefs-{}.json", std::process::id()));
+        let original = Profile::default();
+        let mut first = original.clone();
+        first.guides.head = true;
+        first.bind(Move::Jab, 'g');
+        first.save_changes(&path, &original).unwrap();
+
+        let mut stale = original.clone();
+        stale.guides.guard = true;
+        stale.update_record(Stage::Footwork, 500, 2);
+        stale.save_changes(&path, &original).unwrap();
+        let saved = Profile::load(&path).unwrap();
+        assert!(saved.guides.head && saved.guides.guard);
+        assert_eq!(saved.key_for(Move::Jab), 'g');
+        assert_eq!(saved.best[Stage::Footwork as usize], 500);
+
+        // The stale window can still intentionally make another local preference change.
+        let stale_baseline = stale.clone();
+        stale.speed = 0;
+        stale.save_changes(&path, &stale_baseline).unwrap();
+        let saved = Profile::load(&path).unwrap();
+        assert_eq!(saved.speed, 0);
+        assert!(saved.guides.head && saved.guides.guard);
         fs::remove_file(path.with_extension("lock")).unwrap();
         fs::remove_file(path).unwrap();
     }

@@ -1,4 +1,5 @@
 use crate::lesson::{MOVES, Move, Stage, Stance};
+use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, sync::Arc};
 
 pub const HZ: u32 = 60;
@@ -32,7 +33,7 @@ impl Camera {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub enum Pattern {
     Jab,
     Hook,
@@ -42,6 +43,18 @@ pub enum Pattern {
 }
 
 impl Pattern {
+    pub const ALL: [Self; 5] = [Self::Jab, Self::Hook, Self::Cross, Self::Feint, Self::Step];
+
+    pub fn attack_name(self) -> &'static str {
+        match self {
+            Self::Jab => "Jab",
+            Self::Hook => "Hook",
+            Self::Cross => "Cross",
+            Self::Feint => "Feint",
+            Self::Step => "Footwork",
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Self::Jab => "Slip & straight",
@@ -85,7 +98,7 @@ impl Pattern {
 
 pub const DRILLS: [Pattern; 3] = [Pattern::Jab, Pattern::Hook, Pattern::Cross];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 pub enum Difficulty {
     Rookie,
     Club,
@@ -213,6 +226,31 @@ pub struct Stats {
     pub best_streak: u32,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TimingErrors {
+    pub early: u32,
+    pub late: u32,
+    pub range: u32,
+}
+
+impl TimingErrors {
+    fn plus(self, other: Self) -> Self {
+        Self {
+            early: self.early.saturating_add(other.early),
+            late: self.late.saturating_add(other.late),
+            range: self.range.saturating_add(other.range),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct RecordedInput {
+    /// Exchange-local simulation tick, before the engine advances to the next frame.
+    pub tick: u32,
+    pub action: Move,
+    pub accepted: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Miss {
     Early,
@@ -256,25 +294,90 @@ impl RepEvents {
 #[derive(Clone)]
 pub struct Rep {
     pub frames: Arc<[Frame]>,
+    inputs: Arc<[RecordedInput]>,
     pub cue: &'static str,
     pub pattern: Pattern,
     pub target: Move,
     pub clean: bool,
     pub events: RepEvents,
+    step_tick: Option<u32>,
+    difficulty: Difficulty,
     retry: Round,
 }
 
 impl Rep {
+    pub fn inputs(&self) -> &[RecordedInput] {
+        &self.inputs
+    }
+
+    pub fn retry_segment(&self, start: usize, end: usize) -> Option<Session> {
+        if start >= end || end >= self.frames.len() {
+            return None;
+        }
+        let (start, end) = (u32::try_from(start).ok()?, u32::try_from(end).ok()?);
+        let stance = self.frames.first()?.stance;
+        let mut session = Session::new(self.retry, stance, self.difficulty, 0);
+        let mut inputs = self.inputs.iter().filter(|event| event.accepted).peekable();
+        // Restore all inputs before the selection so an in-flight action, guard
+        // or foot position at the start matches the recording.
+        while session.elapsed < start && !session.finished {
+            while let Some(event) = inputs.next_if(|event| event.tick == session.elapsed) {
+                session.input(event.action);
+            }
+            session.tick();
+        }
+        if session.finished {
+            return None;
+        }
+        session.stats = Stats::default();
+        session.exchange.errors = TimingErrors::default();
+        // Earlier timing feedback belongs to the source recording. A reaction
+        // to a feint, however, is part of the state carried into the segment.
+        if session.exchange.pattern != Pattern::Feint {
+            session.exchange.miss = None;
+        }
+        session.exchange.cue = "Practice the selected timing.";
+        session.segment = Some((start, end + 1));
+        Some(session)
+    }
+
     pub fn retry_round(&self) -> Round {
         self.retry
     }
 
-    /// Align recordings by contact (or the step cue) even when adaptive timing differs.
+    pub fn timeline_ticks(&self) -> [Option<usize>; 4] {
+        let mut marks = self.events.markers();
+        if self.pattern == Pattern::Step {
+            marks[1] = self.step_tick;
+        }
+        marks.map(|tick| {
+            tick.map(|tick| tick as usize)
+                .filter(|&tick| tick < self.frames.len())
+        })
+    }
+
+    fn comparison_key(&self) -> (Pattern, Move, Option<Stance>) {
+        (
+            self.pattern,
+            self.target,
+            self.frames.first().map(|frame| frame.stance),
+        )
+    }
+
+    /// Align comparable recordings at contact (or the step cue), within both timelines.
     pub fn aligned_tick(&self, reference: &Self, tick: usize) -> Option<usize> {
+        if tick >= self.frames.len() || self.comparison_key() != reference.comparison_key() {
+            return None;
+        }
         let local = tick
             .checked_add(reference.events.contact as usize)?
             .checked_sub(self.events.contact as usize)?;
         (local < reference.frames.len()).then_some(local)
+    }
+
+    pub fn recorded_reference(&self) -> Option<Self> {
+        // Use the captured settings even when the UI has since selected another difficulty.
+        self.reference(self.difficulty)
     }
 
     pub fn reference(&self, difficulty: Difficulty) -> Option<Self> {
@@ -320,7 +423,8 @@ struct Exchange {
     action: Option<Action>,
     pending: Option<Action>,
     defense: Option<Move>,
-    step: bool,
+    contact_in_range: Option<bool>,
+    step_tick: Option<u32>,
     counter: bool,
     reset: bool,
     miss: Option<Miss>,
@@ -328,6 +432,8 @@ struct Exchange {
     distance: f32,
     step_motion: Option<((f32, f32), (f32, f32))>,
     frames: Vec<Frame>,
+    inputs: Vec<RecordedInput>,
+    errors: TimingErrors,
     cue: &'static str,
 }
 
@@ -343,7 +449,8 @@ impl Exchange {
             action: None,
             pending: None,
             defense: None,
-            step: false,
+            contact_in_range: None,
+            step_tick: None,
             counter: false,
             reset: false,
             miss: None,
@@ -356,12 +463,31 @@ impl Exchange {
                 },
             step_motion: None,
             frames: Vec::new(),
+            inputs: Vec::new(),
+            errors: TimingErrors::default(),
             cue: if pattern == Pattern::Step {
                 "Wait for the footwork cue."
             } else {
                 "Read the partner’s movement."
             },
         }
+    }
+
+    fn note_error(&mut self, stats: &mut Stats, miss: Miss, cue: &'static str) {
+        match miss {
+            Miss::Early => {
+                stats.early = stats.early.saturating_add(1);
+                self.errors.early = self.errors.early.saturating_add(1);
+            }
+            Miss::Late => {
+                stats.late = stats.late.saturating_add(1);
+                self.errors.late = self.errors.late.saturating_add(1);
+            }
+            Miss::Range => self.errors.range = self.errors.range.saturating_add(1),
+            _ => {}
+        }
+        self.miss = Some(miss);
+        self.cue = cue;
     }
 
     fn impact(&self, difficulty: Difficulty) -> u32 {
@@ -395,7 +521,7 @@ impl Exchange {
         let phase = if self.tick < self.idle {
             Phase::Ready
         } else if self.pattern == Pattern::Step {
-            if self.tick <= opening_end - WINDUP {
+            if self.step_tick.is_none() && self.tick <= opening_end - WINDUP {
                 Phase::Step
             } else {
                 Phase::Recover
@@ -474,6 +600,8 @@ pub struct Session {
     exchange: Exchange,
     closing: bool,
     reps: u32,
+    timing: [TimingErrors; Pattern::ALL.len()],
+    segment: Option<(u32, u32)>,
 }
 
 impl Session {
@@ -493,6 +621,8 @@ impl Session {
             exchange: Exchange::new(Pattern::Jab, Move::RearSlip, 0, Adjustment::Standard),
             closing: false,
             reps: 0,
+            timing: [TimingErrors::default(); Pattern::ALL.len()],
+            segment: None,
         };
         session.exchange = session.next_exchange();
         session
@@ -506,11 +636,31 @@ impl Session {
         }
     }
 
+    pub fn timing_errors(&self, pattern: Pattern) -> TimingErrors {
+        let completed = self.timing[pattern as usize];
+        if self.exchange.pattern == pattern {
+            completed.plus(self.exchange.errors)
+        } else {
+            completed
+        }
+    }
+
+    pub fn segment_remaining(&self) -> Option<u32> {
+        self.segment
+            .map(|(_, end)| end.saturating_sub(self.exchange.tick))
+    }
+
     pub fn target(&self) -> Move {
         self.exchange.target
     }
     pub fn cue(&self) -> &'static str {
-        self.exchange.cue
+        let rep = &self.exchange;
+        // The display reaches the prompt frame before the next simulation update.
+        if rep.pattern == Pattern::Step && rep.tick == rep.idle {
+            rep.target.cue()
+        } else {
+            rep.cue
+        }
     }
 
     pub fn defense_prompt(&self) -> bool {
@@ -529,7 +679,7 @@ impl Session {
     pub fn clean_reference(&self, rep: &Rep) -> Option<&Rep> {
         self.clean_reps
             .iter()
-            .find(|entry| (entry.pattern, entry.target) == (rep.pattern, rep.target))
+            .find(|entry| entry.comparison_key() == rep.comparison_key())
     }
 
     fn next_adjustment(&self) -> Adjustment {
@@ -591,23 +741,27 @@ impl Session {
             return;
         }
         let rep = &mut self.exchange;
-        if rep.pending.is_some() {
+        let accepted = rep.pending.is_none()
+            && rep.action.is_none_or(|current| {
+                let age = rep.tick - current.start;
+                age >= current.kind.duration()
+                    || (rep.defense == Some(current.kind) && age >= WINDUP && action.punch())
+            });
+        let event = RecordedInput {
+            tick: rep.tick,
+            action,
+            accepted,
+        };
+        if rep.inputs.last() != Some(&event) {
+            rep.inputs.push(event);
+        }
+        if !accepted {
             return;
         }
         let accepted = Action {
             kind: action,
             start: rep.tick,
         };
-        if let Some(current) = rep.action
-            && rep.tick < current.start + current.kind.duration()
-        {
-            let age = rep.tick - current.start;
-            let can_transition =
-                rep.defense == Some(current.kind) && age >= WINDUP && action.punch();
-            if !can_transition {
-                return;
-            }
-        }
         rep.action = Some(accepted);
         rep.pending = Some(accepted);
         let (x, z) = (rep.lateral, rep.distance);
@@ -633,7 +787,10 @@ impl Session {
             let frame = self.frame();
             self.exchange.frames.push(frame);
             self.exchange.tick += 1;
-            if self.exchange.tick == self.exchange.end(self.difficulty) {
+            let end = self
+                .segment
+                .map_or_else(|| self.exchange.end(self.difficulty), |(_, end)| end);
+            if self.exchange.tick >= end {
                 self.complete_rep();
                 if matches!(self.round, Round::Retry { .. }) {
                     self.finished = true;
@@ -663,20 +820,6 @@ impl Session {
                 "Watch the partner’s gloves and shoulders."
             };
         }
-        if rep.tick == impact + ACTIVE
-            && rep.defense.is_none()
-            && rep.pattern.punch().is_some()
-            && rep.pattern != Pattern::Feint
-            && rep.miss.is_none()
-        {
-            // Keep the more specific timing or range diagnosis from an attempted defense.
-            rep.cue = if Self::partner_in_range(rep) {
-                "The partner’s punch got through."
-            } else {
-                rep.miss = Some(Miss::Range);
-                "You stepped out of reach. Reset your distance for the drill."
-            };
-        }
         if let Some(action) = rep.pending {
             let ready = action.start + WINDUP;
             let defense = !action.kind.punch()
@@ -699,6 +842,28 @@ impl Session {
                 Self::judge(rep, &mut self.stats, action, impact, opening);
             }
         }
+        if rep.tick == impact {
+            // Record reach after same-tick movement has resolved. Movement during
+            // recovery must not change whether the earlier punch reached the boxer.
+            rep.contact_in_range = Some(Self::partner_in_range(rep));
+        }
+        if rep.tick == impact + ACTIVE
+            && rep.defense.is_none()
+            && rep.pattern.punch().is_some()
+            && rep.pattern != Pattern::Feint
+            && rep.miss.is_none()
+        {
+            // Keep the more specific timing or range diagnosis from an attempted defense.
+            if rep.contact_in_range == Some(true) {
+                rep.cue = "The partner’s punch got through.";
+            } else {
+                rep.note_error(
+                    &mut self.stats,
+                    Miss::Range,
+                    "You stepped out of reach. Reset your distance for the drill.",
+                );
+            }
+        }
     }
 
     fn judge(rep: &mut Exchange, stats: &mut Stats, action: Action, impact: u32, opening: u32) {
@@ -713,17 +878,17 @@ impl Session {
             return;
         }
         if rep.pattern == Pattern::Step {
-            if !rep.step {
+            if rep.step_tick.is_none() {
                 if action.start < rep.idle {
-                    stats.early += 1;
-                    rep.miss = Some(Miss::Early);
-                    rep.cue = "Early step. Wait for the footwork cue.";
+                    rep.note_error(stats, Miss::Early, "Early step. Wait for the footwork cue.");
                 } else if tick > opening {
-                    stats.late += 1;
-                    rep.miss = Some(Miss::Late);
-                    rep.cue = "Late step. Move while the footwork cue is active.";
+                    rep.note_error(
+                        stats,
+                        Miss::Late,
+                        "Late step. Move while the footwork cue is active.",
+                    );
                 } else if kind == rep.target {
-                    rep.step = true;
+                    rep.step_tick = Some(tick);
                     rep.miss = None;
                     stats.footwork += 1;
                     stats.score += 100;
@@ -743,13 +908,17 @@ impl Session {
             rep.cue = "Clean rep. Back in guard.";
         } else if !rep.counter && kind.punch() {
             if tick < impact + ACTIVE {
-                stats.early += 1;
-                rep.miss = Some(Miss::Early);
-                rep.cue = "The counter came before the attack cleared.";
+                rep.note_error(
+                    stats,
+                    Miss::Early,
+                    "The counter came before the attack cleared.",
+                );
             } else if tick > opening {
-                stats.late += 1;
-                rep.miss = Some(Miss::Late);
-                rep.cue = "Your counter came after the opening closed.";
+                rep.note_error(
+                    stats,
+                    Miss::Late,
+                    "Your counter came after the opening closed.",
+                );
             } else if rep.defense.is_none() || !counter_matches(rep.pattern, kind) {
                 rep.miss = Some(Miss::Wrong);
                 rep.cue = if rep.defense.is_none() {
@@ -758,8 +927,11 @@ impl Session {
                     "Use the return shown in the drill."
                 };
             } else if rep.distance.hypot(rep.lateral) > kind.reach() {
-                rep.miss = Some(Miss::Range);
-                rep.cue = "The counter fell short. Check your distance.";
+                rep.note_error(
+                    stats,
+                    Miss::Range,
+                    "The counter fell short. Check your distance.",
+                );
             } else {
                 rep.counter = true;
                 rep.events.counter = Some(tick);
@@ -770,16 +942,26 @@ impl Session {
             }
         } else if rep.defense.is_none() && !kind.footwork() {
             if tick + DEFENSE_LEAD < impact {
-                stats.early += 1;
-                rep.miss = Some(Miss::Early);
-                rep.cue = "Early defense. Wait for the glove to come forward.";
+                rep.note_error(
+                    stats,
+                    Miss::Early,
+                    "Early defense. Wait for the glove to come forward.",
+                );
             } else if tick >= impact + ACTIVE {
-                stats.late += 1;
-                rep.miss = Some(Miss::Late);
-                rep.cue = "Late defense. Move as the punch comes forward.";
-            } else if !Self::partner_in_range(rep) {
-                rep.miss = Some(Miss::Range);
-                rep.cue = "You were outside the punch’s reach. Reset your distance for the drill.";
+                rep.note_error(
+                    stats,
+                    Miss::Late,
+                    "Late defense. Move as the punch comes forward.",
+                );
+            } else if !rep
+                .contact_in_range
+                .unwrap_or_else(|| Self::partner_in_range(rep))
+            {
+                rep.note_error(
+                    stats,
+                    Miss::Range,
+                    "You were outside the punch’s reach. Reset your distance for the drill.",
+                );
             } else if !defense_matches(rep.pattern, kind) || rep.lateral.abs() > 0.64 {
                 rep.miss = Some(Miss::Wrong);
                 rep.cue = "That movement missed the drill’s defensive line.";
@@ -810,12 +992,29 @@ impl Session {
                     ..
                 }
         );
-        let clean = match rep.pattern {
-            Pattern::Step => rep.step,
-            Pattern::Feint => rep.miss.is_none(),
-            _ => rep.defense.is_some() && (defense_only || rep.counter),
+        let clean = if let Some((start, _)) = self.segment {
+            if rep.pattern == Pattern::Feint {
+                let reveal = rep.impact(self.difficulty);
+                start <= reveal && rep.tick > reveal && rep.miss.is_none()
+            } else {
+                self.stats.score > 0 && rep.miss.is_none()
+            }
+        } else {
+            match rep.pattern {
+                Pattern::Step => rep.step_tick.is_some(),
+                Pattern::Feint => rep.miss.is_none(),
+                _ => rep.defense.is_some() && (defense_only || rep.counter),
+            }
         };
-        let cue = if clean {
+        let cue = if self.segment.is_some() {
+            if clean && rep.pattern == Pattern::Feint {
+                "Good read. You held your guard."
+            } else if self.stats.score == 0 && rep.miss.is_none() {
+                "Segment complete. No action scored inside this selection."
+            } else {
+                rep.cue
+            }
+        } else if clean {
             self.stats.streak += 1;
             self.stats.best_streak = self.stats.best_streak.max(self.stats.streak);
             if rep.pattern == Pattern::Feint {
@@ -850,12 +1049,17 @@ impl Session {
         } else {
             rep.impact(self.difficulty)
         };
+        let row = &mut self.timing[rep.pattern as usize];
+        *row = row.plus(std::mem::take(&mut rep.errors));
         let recording = Rep {
+            inputs: std::mem::take(&mut rep.inputs).into(),
             // Live review and the missed-rep slot can share the same immutable recording.
             frames: std::mem::take(&mut rep.frames).into(),
             cue,
             clean,
             events: rep.events,
+            step_tick: rep.step_tick,
+            difficulty: self.difficulty,
             pattern: rep.pattern,
             target: rep.target,
             retry: Round::Retry {
@@ -867,9 +1071,11 @@ impl Session {
             },
         };
         if recording.clean {
-            if let Some(previous) = self.clean_reps.iter_mut().find(|entry| {
-                (entry.pattern, entry.target) == (recording.pattern, recording.target)
-            }) {
+            if let Some(previous) = self
+                .clean_reps
+                .iter_mut()
+                .find(|entry| entry.comparison_key() == recording.comparison_key())
+            {
                 *previous = recording.clone();
             } else {
                 self.clean_reps.push(recording.clone());
@@ -1340,7 +1546,7 @@ mod tests {
             missed.tick();
         }
         let rep = missed.last.unwrap();
-        let ghost = rep.reference(Difficulty::Pro).unwrap();
+        let ghost = rep.recorded_reference().unwrap();
         assert!(!rep.clean && ghost.clean);
         assert_eq!(rep.events.contact, ghost.events.contact);
         assert_eq!(rep.frames.len(), ghost.frames.len());
@@ -1384,5 +1590,86 @@ mod tests {
             Some(ghost.events.contact as usize)
         );
         assert_eq!(ghost.aligned_tick(&rep, 0), None);
+    }
+    #[test]
+    fn footwork_prompt_matches_the_scoring_window_and_records_the_step() {
+        let mut session = Session::new(
+            Round::Challenge(Stage::Footwork),
+            Stance::Orthodox,
+            Difficulty::Rookie,
+            14,
+        );
+        let cue = session.exchange.idle;
+        let end = session.exchange.end(session.difficulty);
+        until(&mut session, cue);
+        assert_eq!(session.frame().phase, Phase::Step);
+        assert_eq!(session.cue(), session.target().cue());
+
+        session.input(session.target());
+        until(&mut session, cue + WINDUP + 1);
+        assert_eq!(session.frame().phase, Phase::Recover);
+        assert_eq!(session.cue(), "Clean step. Finish balanced in stance.");
+        until(&mut session, end);
+        let rep = session.last.unwrap();
+        assert_eq!(
+            rep.timeline_ticks(),
+            [
+                Some(cue as usize),
+                Some((cue + WINDUP) as usize),
+                None,
+                None
+            ]
+        );
+    }
+
+    #[test]
+    fn replay_does_not_align_a_ghost_event_beyond_the_slider() {
+        let mut missed = drill();
+        until(&mut missed, 289);
+        let rep = missed.last.unwrap();
+        let mut session = Session::new(
+            Round::Retry {
+                pattern: Pattern::Jab,
+                target: Move::RearSlip,
+                idle: DRILL_IDLE,
+                defense_only: false,
+                adjustment: Adjustment::Late,
+            },
+            Stance::Orthodox,
+            Difficulty::Rookie,
+            0,
+        );
+        let impact = session.exchange.impact(session.difficulty);
+        let opening = session.exchange.opening(session.difficulty);
+        let end = session.exchange.end(session.difficulty);
+        until(&mut session, impact - WINDUP);
+        session.input(Move::RearSlip);
+        until(&mut session, impact + ACTIVE);
+        session.input(Move::Cross);
+        // The extended opening permits a guard reset past the end of the shorter replay.
+        until(&mut session, opening + 42 - WINDUP);
+        session.input(Move::Guard);
+        until(&mut session, end);
+        let mut ghost = session.last.unwrap();
+        let guard = ghost.events.guard.unwrap() as usize;
+        assert_eq!(ghost.aligned_tick(&rep, guard), None);
+        assert_eq!(rep.aligned_tick(&ghost, rep.frames.len()), None);
+        ghost.target = Move::LeadSlip;
+        assert_eq!(rep.aligned_tick(&ghost, rep.events.contact as usize), None);
+    }
+
+    #[test]
+    fn moving_in_after_contact_does_not_turn_a_short_punch_into_a_hit() {
+        let mut session = drill();
+        session.input(Move::Back);
+        until(&mut session, 32);
+        session.input(Move::RearStep);
+        let impact = session.exchange.impact(session.difficulty);
+        until(&mut session, impact - 4);
+        session.input(Move::Forward);
+        until(&mut session, impact + ACTIVE + 1);
+        assert!(Session::partner_in_range(&session.exchange));
+        assert_eq!(session.exchange.contact_in_range, Some(false));
+        assert!(session.cue().contains("out of reach"));
     }
 }

@@ -1,0 +1,27 @@
+file,phrase,duration_seconds
+jab.wav,Jab.,0.301
+cross.wav,Cross.,0.370
+lead_hook.wav,Lead hook.,0.466
+rear_hook.wav,Rear hook.,0.408
+lead_uppercut.wav,Lead uppercut.,0.621
+rear_uppercut.wav,Rear uppercut.,0.613
+counter_now.wav,Counter now.,0.616
+slip_left.wav,Slip left.,0.586
+slip_right.wav,Slip right.,0.551
+bob.wav,Bob.,0.313
+weave.wav,Weave.,0.325
+block.wav,Block.,0.299
+high_guard.wav,High guard.,0.557
+back_to_guard.wav,Back to guard.,0.704
+step_forward.wav,Step forward.,0.747
+step_back.wav,Step back.,0.584
+step_left.wav,Step left.,0.600
+step_right.wav,Step right.,0.565
+pivot.wav,Pivot.,0.363
+ready.wav,Ready.,0.302
+begin.wav,Begin.,0.391
+rest.wav,Rest.,0.317
+round_complete.wav,Round complete.,0.741
+too_early.wav,Too early.,0.387
+too_late.wav,Too late.,0.444
+out_of_range.wav,Out of range.,0.606
