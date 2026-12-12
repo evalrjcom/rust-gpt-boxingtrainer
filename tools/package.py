@@ -81,7 +81,6 @@ def package(platform, binary, output):
         pending_checksum = work / f"{archive.name}.sha256"
         target = stage / executable
         shutil.copyfile(binary, target)
-        target.chmod(0o755)
         shutil.copyfile(ROOT / "README.md", stage / "README.md")
         collect_notices(stage)
 
@@ -102,9 +101,14 @@ def package(platform, binary, output):
                 if bundle.testzip() is not None:
                     raise RuntimeError(f"Corrupt ZIP archive {archive}")
         else:
+            def set_linux_permissions(member):
+                # Windows hosts cannot set Unix execute bits on the staging file.
+                member.mode = 0o755 if member.name == executable else 0o644
+                return member
+
             with tarfile.open(pending_archive, "w:gz") as bundle:
                 for path in files:
-                    bundle.add(path, arcname=path.relative_to(stage))
+                    bundle.add(path, arcname=path.relative_to(stage), filter=set_linux_permissions)
             with tarfile.open(pending_archive) as bundle:
                 if bundle.getmember(executable).mode & 0o111 == 0:
                     raise RuntimeError("The packaged executable lost its execute bit.")

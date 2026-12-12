@@ -1,5 +1,6 @@
 import hashlib
 import struct
+import tarfile
 import tempfile
 import unittest
 import zipfile
@@ -62,6 +63,10 @@ class PackageTests(unittest.TestCase):
                     if platform == "windows":
                         with zipfile.ZipFile(archive) as bundle:
                             self.assertEqual(bundle.read("boxingtrainer.exe"), header)
+                    else:
+                        with tarfile.open(archive) as bundle:
+                            self.assertEqual(bundle.getmember("boxingtrainer").mode, 0o755)
+                            self.assertEqual(bundle.getmember("README.md").mode, 0o644)
 
 
 def version_in_manifest():
